@@ -1,6 +1,6 @@
 "use client";
 
-import { createPiSdk } from "@swetate/core";
+import { createPiSDK } from "@swetate/core";
 import { authPlugin } from "@swetate/auth";
 import { userStatePlugin } from "@swetate/user-state";
 import { PI_NETWORK_CONFIG } from "@/lib/system-config";
@@ -32,10 +32,15 @@ export interface PiSdk {
 const STORAGE_PREFIX = "pilegacy_state_";
 
 export function buildPiSdk(): PiSdk {
-  const rawPi = createPiSdk({ backendUrl: PI_NETWORK_CONFIG.BACKEND_URL });
-  rawPi.use(authPlugin());
-  rawPi.use(userStatePlugin());
-  const basePi = rawPi as unknown as PiSdk;
+  let basePi: PiSdk | null = null;
+  try {
+    const rawPi = createPiSDK({ backendUrl: PI_NETWORK_CONFIG.BACKEND_URL });
+    rawPi.use(authPlugin());
+    rawPi.use(userStatePlugin());
+    basePi = rawPi as unknown as PiSdk;
+  } catch {
+    basePi = null;
+  }
 
   let currentUser: PiUser | null = null;
 
@@ -58,9 +63,12 @@ export function buildPiSdk(): PiSdk {
           currentUser = authResult.user;
           return authResult.user;
         }
-        const user = await basePi.auth.login(scopes);
-        currentUser = user;
-        return user;
+        if (basePi) {
+          const user = await basePi.auth.login(scopes);
+          currentUser = user;
+          return user;
+        }
+        throw new Error("Please open this app inside Pi Browser.");
       },
       getUser: () => currentUser,
       isLoggedIn: () => currentUser !== null,
@@ -68,41 +76,43 @@ export function buildPiSdk(): PiSdk {
     userState: {
       get: async (key: string) => {
         try {
-          return await basePi.userState.get(key);
+          if (basePi) return await basePi.userState.get(key);
         } catch {
-          const saved = window.localStorage.getItem(STORAGE_PREFIX + key);
-          return saved ? (JSON.parse(saved) as UserStateRecord) : null;
+          // Dùng bộ nhớ cục bộ nếu máy chủ cũ không phản hồi
         }
+        const saved = window.localStorage.getItem(STORAGE_PREFIX + key);
+        return saved ? (JSON.parse(saved) as UserStateRecord) : null;
       },
       set: async (key: string, blob: Record<string, unknown>) => {
         window.localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify({ key, blob }));
         try {
-          await basePi.userState.set(key, blob);
+          if (basePi) await basePi.userState.set(key, blob);
         } catch {
-          // Bỏ qua lỗi 404 từ máy chủ cũ khi chạy độc lập trên Netlify
+          // Bỏ qua lỗi 404 từ máy chủ cũ
         }
       },
       delete: async (key: string) => {
         window.localStorage.removeItem(STORAGE_PREFIX + key);
         try {
-          await basePi.userState.delete(key);
+          if (basePi) await basePi.userState.delete(key);
         } catch {
           // Bỏ qua lỗi 404
         }
       },
       keys: async () => {
         try {
-          return await basePi.userState.keys();
+          if (basePi) return await basePi.userState.keys();
         } catch {
-          const result: string[] = [];
-          for (let i = 0; i < window.localStorage.length; i++) {
-            const k = window.localStorage.key(i);
-            if (k && k.startsWith(STORAGE_PREFIX)) {
-              result.push(k.slice(STORAGE_PREFIX.length));
-            }
-          }
-          return result;
+          // Dùng bộ nhớ cục bộ nếu máy chủ cũ không phản hồi
         }
+        const result: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith(STORAGE_PREFIX)) {
+            result.push(k.slice(STORAGE_PREFIX.length));
+          }
+        }
+        return result;
       },
     },
   };
