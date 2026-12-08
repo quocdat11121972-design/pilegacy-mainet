@@ -304,9 +304,10 @@ export function PiAuthProvider({ children }: { children: ReactNode }) {
       const pi = buildPiSdk();
       const user = await pi.auth.login();
       setUsername(user.username || null);
-      const success = await sdkLite.login();
-      if (!success) {
-        throw new Error("Login failed. Please try again.");
+try {
+        await sdkLite.login();
+      } catch (e) {
+        console.warn("SDKLite login skipped:", e);
       }
 
       const sdkInstance = createSdk(sdkLite, pi);
