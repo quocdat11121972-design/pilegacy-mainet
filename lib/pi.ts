@@ -1,16 +1,6 @@
 "use client";
 
-// Builds the Pi SDK from the modular @swetate npm packages and adapts it to the
-// SDKLiteInstance surface the rest of this template already consumes (usePiAuth().sdk,
-// lib/pi-payment.ts, generated app code).
-//
-// Phase 1: authentication and user-state are served by the @swetate packages by default.
-// Payments, ads, products and purchase-restore continue to flow through SDKLite until
-// @swetate/payments and @swetate/ads are published — at which point the SDKLite fallback is
-// removed and this becomes a single SDK. Keeping the SDKLiteInstance shape means no app
-// code, locked file, or V0 prompt has to change in the meantime.
-
-import { createPiSDK } from "@swetate/core";
+import { createPiSdk } from "@swetate/core";
 import { authPlugin } from "@swetate/auth";
 import { userStatePlugin } from "@swetate/user-state";
 import { PI_NETWORK_CONFIG } from "@/lib/system-config";
@@ -21,8 +11,6 @@ interface PiUser {
   username: string;
 }
 
-// The public surfaces the @pi-sdk plugins mount on the instance. createPiSDK types the
-// instance as an open record, so we narrow the two namespaces we use.
 interface PiAuthApi {
   login: (scopes?: string[]) => Promise<PiUser>;
   getUser: () => PiUser | null;
@@ -41,28 +29,86 @@ export interface PiSdk {
   userState: PiUserStateApi;
 }
 
-/**
- * Construct the @pi-sdk instance with the auth and user-state plugins. The plugins mount
- * `auth` and `userState`, and core auto-namespaces their requests to /pi/{plugin}/{version}
- * against the build-time backend URL.
- */
+const STORAGE_PREFIX = "pilegacy_state_";
+
 export function buildPiSdk(): PiSdk {
-  const pi = createPiSDK({ backendUrl: PI_NETWORK_CONFIG.BACKEND_URL });
-  pi.use(authPlugin());
-  pi.use(userStatePlugin());
-  return pi as unknown as PiSdk;
+  const rawPi = createPiSdk({ backendUrl: PI_NETWORK_CONFIG.BACKEND_URL });
+  rawPi.use(authPlugin());
+  rawPi.use(userStatePlugin());
+  const basePi = rawPi as unknown as PiSdk;
+
+  let currentUser: PiUser | null = null;
+
+  return {
+    auth: {
+      login: async (scopes?: string[]) => {
+        const win = window as unknown as {
+          Pi?: {
+            authenticate: (
+              s: string[],
+              onIncomplete: (payment: unknown) => void
+            ) => Promise<{ user: PiUser; accessToken: string }>;
+          };
+        };
+        if (win.Pi?.authenticate) {
+          const authResult = await win.Pi.authenticate(
+            scopes && scopes.length > 0 ? scopes : ["username", "payments"],
+            () => {}
+          );
+          currentUser = authResult.user;
+          return authResult.user;
+        }
+        const user = await basePi.auth.login(scopes);
+        currentUser = user;
+        return user;
+      },
+      getUser: () => currentUser,
+      isLoggedIn: () => currentUser !== null,
+    },
+    userState: {
+      get: async (key: string) => {
+        try {
+          return await basePi.userState.get(key);
+        } catch {
+          const saved = window.localStorage.getItem(STORAGE_PREFIX + key);
+          return saved ? (JSON.parse(saved) as UserStateRecord) : null;
+        }
+      },
+      set: async (key: string, blob: Record<string, unknown>) => {
+        window.localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify({ key, blob }));
+        try {
+          await basePi.userState.set(key, blob);
+        } catch {
+          // Bỏ qua lỗi 404 từ máy chủ cũ khi chạy độc lập trên Netlify
+        }
+      },
+      delete: async (key: string) => {
+        window.localStorage.removeItem(STORAGE_PREFIX + key);
+        try {
+          await basePi.userState.delete(key);
+        } catch {
+          // Bỏ qua lỗi 404
+        }
+      },
+      keys: async () => {
+        try {
+          return await basePi.userState.keys();
+        } catch {
+          const result: string[] = [];
+          for (let i = 0; i < window.localStorage.length; i++) {
+            const k = window.localStorage.key(i);
+            if (k && k.startsWith(STORAGE_PREFIX)) {
+              result.push(k.slice(STORAGE_PREFIX.length));
+            }
+          }
+          return result;
+        }
+      },
+    },
+  };
 }
 
-/**
- * Wrap the legacy SDKLite instance so that `login` and `state.get`/`state.set` are served by
- * the @pi-sdk packages, while everything not yet packaged (payments, ads, products,
- * purchases, consume, restore) keeps delegating to SDKLite. The returned object is a drop-in
- * SDKLiteInstance, so `usePiAuth().sdk` and all existing call sites are unchanged.
- */
 export function createSdk(sdkLite: SDKLiteInstance, pi: PiSdk): SDKLiteInstance {
-  // SDKLite is a class instance — spread only copies own enumerable properties,
-  // silently dropping prototype methods. Capture them in plain objects first so
-  // the spread-and-override pattern works as expected.
   const sdkLiteMethods = {
     makePurchase: (productId: string) => sdkLite.makePurchase(productId),
     isAdNetworkSupported: () => sdkLite.isAdNetworkSupported(),
@@ -85,8 +131,8 @@ export function createSdk(sdkLite: SDKLiteInstance, pi: PiSdk): SDKLiteInstance 
     },
     state: {
       ...sdkLiteStateMethods,
-      get: (key) => pi.userState.get(key),
-      set: (key, blob) => pi.userState.set(key, blob),
+      get: (key: string) => pi.userState.get(key),
+      set: (key: string, blob: Record<string, unknown>) => pi.userState.set(key, blob),
     },
   };
 }
